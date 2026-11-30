@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "comment-bot",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "d1_databases": [
+    { "binding": "DB", "database_name": "comment-bot" }
+  ],
+  "triggers": { "crons": ["0 3 * * *"] },
+  "observability": { "enabled": true }
+}

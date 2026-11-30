@@ -1,0 +1,23 @@
+{
+  "name": "comment-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Free Instagram comment-to-DM bot on Cloudflare Workers",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ADMIN_PASSWORD": {
+        "description": "Make up a password for your bot's admin page. Save it in your password manager."
+      },
+      "DB": {
+        "description": "Where the bot keeps your keywords and settings. Keep the suggested name."
+      }
+    }
+  }
+}
