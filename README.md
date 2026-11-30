@@ -1,9 +1,10 @@
 # Comment Bot
 
-A free Instagram comment-to-DM bot. When someone comments your keyword, it replies to their comment and sends them a DM with your link. It runs on Cloudflare's free plan, so there's nothing to pay and your computer can stay off.
+A free comment-to-DM bot for Instagram and Facebook. When someone comments your keyword, it replies to their comment and sends them a DM with your link. It runs on Cloudflare's free plan, so there's nothing to pay and your computer can stay off.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/manilla-buch/comment-bot)
 
+- Works on Instagram and Facebook with one setup
 - Several keywords, each with its own link
 - Rotating public replies, DM texts and button texts, so it doesn't look automated
 - Counts comments, DMs and link clicks
