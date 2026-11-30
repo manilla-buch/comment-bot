@@ -41,9 +41,9 @@ Save both passwords in your password manager.
 ## Step 1: Put the bot on Cloudflare
 
 1. Click the **Deploy to Cloudflare** button on the Comment Bot page.
-2. Log in to Cloudflare. When it asks to connect GitHub, click **Connect**, log in to GitHub and click **Authorize**. This lets Cloudflare put a copy of the bot in your GitHub account.
+2. Log in to Cloudflare. Under **Git account**, click **New GitHub connection**, log in to GitHub and click **Authorize**. This lets Cloudflare put a copy of the bot in your GitHub account.
 3. Keep the suggested names. Under **ADMIN_PASSWORD**, make up a password and save it in your password manager.
-4. Click **Create and deploy** and wait for it to finish.
+4. Click **Deploy** and wait for it to finish.
 5. Open your bot's address and add `/admin` to the end. It looks like `https://comment-bot.yourname.workers.dev/admin`
 6. Log in with any username and the password from step 3.
 
