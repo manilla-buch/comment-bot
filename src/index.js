@@ -1,4 +1,4 @@
-// Comment Bot: free Instagram comment-to-DM replies on Cloudflare Workers.
+// Comment Bot: free Instagram and Facebook comment-to-DM replies on Cloudflare Workers.
 // Someone comments a keyword on your post -> they get a public reply and a DM with your link.
 // Everything is set up on the /admin page. The only secret is ADMIN_PASSWORD.
 
@@ -76,9 +76,34 @@ async function handleWebhook(data, env, origin) {
   for (const entry of data.entry || []) {
     const myId = String(entry.id);
     for (const change of entry.changes || []) {
-      if (change.field === "comments") await handleComment(change.value, myId, rules, env, origin);
+      const v = change.value || {};
+      if (data.object === "page") {
+        // Facebook Page: new comments arrive on the "feed" field.
+        if (change.field === "feed" && v.item === "comment" && v.verb === "add") {
+          await handleComment({ id: v.comment_id, text: v.message, fromId: v.from?.id }, facebook(env, myId), rules, env, origin);
+        }
+      } else if (change.field === "comments") {
+        await handleComment({ id: v.id, text: v.text, fromId: v.from?.id }, instagram(env, myId), rules, env, origin);
+      }
     }
   }
+}
+
+// Each platform knows how to reply publicly and how to send the private reply.
+function instagram(env, myId) {
+  return {
+    myId,
+    reply: (commentId, message) => ig(env, `/${commentId}/replies`, { message }),
+    dm: (commentId, message) => ig(env, `/${myId}/messages`, { recipient: { comment_id: commentId }, message }),
+  };
+}
+
+function facebook(env, pageId) {
+  return {
+    myId: pageId,
+    reply: (commentId, message) => fb(env, pageId, `/${commentId}/comments`, { message }),
+    dm: (commentId, message) => fb(env, pageId, `/${pageId}/messages`, { recipient: { comment_id: commentId }, message }),
+  };
 }
 
 function findRule(text, rules) {
@@ -91,9 +116,9 @@ function findRule(text, rules) {
   return null;
 }
 
-async function handleComment(c, myId, rules, env, origin) {
+async function handleComment(c, platform, rules, env, origin) {
   if (!c?.id || !c.text) return;
-  if (String(c.from?.id) === myId) return; // ignore your own comments and replies
+  if (String(c.fromId) === platform.myId) return; // ignore your own comments and replies
   const rule = findRule(c.text, rules);
   if (!rule) return;
 
@@ -104,20 +129,19 @@ async function handleComment(c, myId, rules, env, origin) {
 
   const replies = lines(rule.replies);
   if (replies.length) {
-    const pub = await ig(env, `/${c.id}/replies`, { message: pick(replies) });
+    const pub = await platform.reply(c.id, pick(replies));
     if (pub.ok) await count(env, rule.id, "replies");
   }
 
   const text = (pick(lines(rule.dms)) || "Here's the link :)").slice(0, MAX_DM);
   const token = crypto.randomUUID();
   const button = (pick(lines(rule.buttons)) || "Open link").slice(0, MAX_BUTTON);
-  let dm = await ig(env, `/${myId}/messages`, {
-    recipient: { comment_id: c.id },
-    message: { attachment: { type: "template", payload: { template_type: "button", text, buttons: [{ type: "web_url", title: button, url: `${origin}/go/${token}` }] } } },
+  let dm = await platform.dm(c.id, {
+    attachment: { type: "template", payload: { template_type: "button", text, buttons: [{ type: "web_url", title: button, url: `${origin}/go/${token}` }] } },
   });
   if (!dm.ok) {
     // Fallback: plain text with the link in it.
-    dm = await ig(env, `/${myId}/messages`, { recipient: { comment_id: c.id }, message: { text: `${text}\n\n${rule.link}` } });
+    dm = await platform.dm(c.id, { text: `${text}\n\n${rule.link}` });
   }
   if (dm.ok) {
     await env.DB.prepare("INSERT INTO links (token, rule_id, url, sent_at, clicked_at) VALUES (?, ?, ?, ?, NULL)").bind(token, rule.id, rule.link, Date.now()).run();
@@ -142,31 +166,76 @@ async function openLink(url, env) {
 
 // ---------- Instagram API ----------
 
-async function ig(env, path, body) {
-  const token = await getSetting(env, "ig_token");
-  if (!token) {
-    await logError(env, "Can't reply yet: the Instagram token isn't saved on the admin page.");
-    return { ok: false };
-  }
+async function post(env, path, body, token, label) {
   const res = await fetch(API + path, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
     body: JSON.stringify(body),
   });
-  if (!res.ok) await logError(env, `Instagram said no (${res.status}) to ${path.includes("replies") ? "the public reply" : "the DM"}: ${await res.text()}`);
+  if (!res.ok) await logError(env, `${label} said no (${res.status}) to ${path.endsWith("/messages") ? "the DM" : "the public reply"}: ${await res.clone().text()}`);
   return res;
+}
+
+async function ig(env, path, body) {
+  const token = await getSetting(env, "ig_token");
+  if (!token) {
+    await logError(env, "Can't reply yet: the token isn't saved on the admin page.");
+    return { ok: false };
+  }
+  return post(env, path, body, token, "Instagram");
+}
+
+// Facebook replies are sent with the Page's own token, which we get with the saved token.
+async function fb(env, pageId, path, body) {
+  let token = await pageToken(env, pageId, false);
+  if (!token) return { ok: false };
+  let res = await post(env, path, body, token, "Facebook");
+  if (res.status === 401 || res.status === 400) {
+    // The stored Page token may be out of date: fetch a fresh one and try once more.
+    let code = 0;
+    try { code = (await res.clone().json())?.error?.code; } catch {}
+    if (code === 190) {
+      token = await pageToken(env, pageId, true);
+      if (token) res = await post(env, path, body, token, "Facebook");
+    }
+  }
+  return res;
+}
+
+async function pageToken(env, pageId, fresh) {
+  if (!fresh) {
+    const cached = await getSetting(env, `page_token:${pageId}`);
+    if (cached) return cached;
+  }
+  const token = await getSetting(env, "ig_token");
+  if (!token) {
+    await logError(env, "Can't reply yet: the token isn't saved on the admin page.");
+    return null;
+  }
+  const res = await fetch(`${API}/${pageId}?fields=access_token`, { headers: { Authorization: `Bearer ${token}` } });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.access_token) {
+    await logError(env, `Couldn't get access to the Facebook Page: ${data?.error?.message || res.status}. Give the system user your Page and make a new token.`);
+    return null;
+  }
+  await setSetting(env, `page_token:${pageId}`, data.access_token);
+  return data.access_token;
 }
 
 async function checkConnection(env) {
   const token = await getSetting(env, "ig_token");
-  if (!token) return { ok: false, text: "No Instagram token saved yet." };
+  if (!token) return { ok: false, text: "No token saved yet." };
   try {
     const res = await fetch(`${API}/me/accounts?fields=name,instagram_business_account{id,username}`, { headers: { Authorization: `Bearer ${token}` } });
     const data = await res.json();
     if (!res.ok) return { ok: false, text: `The token doesn't work: ${data?.error?.message || res.status}` };
-    const accounts = (data.data || []).map((p) => p.instagram_business_account?.username).filter(Boolean);
-    if (!accounts.length) return { ok: false, text: "The token works, but no Instagram account is connected to it. Add your Facebook Page and Instagram account as assets to the system user and generate the token again." };
-    return { ok: true, text: `Connected to @${accounts.join(", @")}` };
+    const pages = data.data || [];
+    const accounts = pages.map((p) => p.instagram_business_account?.username).filter(Boolean);
+    if (!pages.length) return { ok: false, text: "The token works, but no Facebook Page or Instagram account is connected to it. Add them as assets to the system user and generate the token again." };
+    const parts = [];
+    if (accounts.length) parts.push(`Instagram @${accounts.join(", @")}`);
+    parts.push(`Facebook Page ${pages.map((p) => p.name).join(", ")}`);
+    return { ok: true, text: `Connected to ${parts.join(" and ")}` };
   } catch (e) {
     return { ok: false, text: `Couldn't reach Instagram: ${e}` };
   }
@@ -179,7 +248,7 @@ async function subscribePages(env) {
   try {
     const res = await fetch(`${API}/me/accounts?fields=id,name,access_token,instagram_business_account{username}`, { headers: { Authorization: `Bearer ${token}` } });
     const data = await res.json();
-    const pages = (data.data || []).filter((p) => p.instagram_business_account && p.access_token);
+    const pages = (data.data || []).filter((p) => p.access_token);
     const done = [];
     for (const p of pages) {
       const r = await fetch(`${API}/${p.id}/subscribed_apps`, {
@@ -187,7 +256,8 @@ async function subscribePages(env) {
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ subscribed_fields: "feed", access_token: p.access_token }),
       });
-      if (r.ok) done.push("@" + p.instagram_business_account.username);
+      await setSetting(env, `page_token:${p.id}`, p.access_token);
+      if (r.ok) done.push(p.instagram_business_account ? `${p.name} and @${p.instagram_business_account.username}` : p.name);
       else await logError(env, `Couldn't turn on notifications for ${p.name}: ${await r.text()}`);
     }
     return done.length ? ` Notifications turned on for ${done.join(", ")}.` : "";
@@ -197,13 +267,16 @@ async function subscribePages(env) {
   }
 }
 
-async function validSignature(body, header, secret) {
-  if (!header || !secret) return false;
+async function validSignature(body, header, secrets) {
+  if (!header || !secrets) return false;
   const given = header.replace("sha256=", "");
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret.trim()), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body));
-  const hex = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
-  return hex.length === given.length && timingSafeEqual(hex, given);
+  for (const secret of secrets.split(",").map((x) => x.trim()).filter(Boolean)) {
+    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body));
+    const hex = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    if (hex.length === given.length && timingSafeEqual(hex, given)) return true;
+  }
+  return false;
 }
 
 function timingSafeEqual(a, b) {
@@ -218,6 +291,9 @@ let ready = false;
 async function setup(env) {
   if (ready) return;
   if (!env.DB) throw new Error("The D1 database isn't connected. Add a D1 binding called DB.");
+  // Older versions stored links differently. That data is short-lived, so start the table fresh.
+  const { results: cols } = await env.DB.prepare("PRAGMA table_info(links)").all();
+  if (cols.length && !cols.some((c) => c.name === "url")) await env.DB.prepare("DROP TABLE links").run();
   await env.DB.batch([
     env.DB.prepare("CREATE TABLE IF NOT EXISTS comments (comment_id TEXT PRIMARY KEY, created_at INTEGER)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS links (token TEXT PRIMARY KEY, rule_id INTEGER, url TEXT, sent_at INTEGER, clicked_at INTEGER)"),
@@ -227,11 +303,12 @@ async function setup(env) {
     env.DB.prepare("CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY AUTOINCREMENT, keyword TEXT, link TEXT, replies TEXT, dms TEXT, buttons TEXT, active INTEGER DEFAULT 1)"),
   ]);
   if (!(await getSetting(env, "verify_token"))) {
+    // Make a random verify token the first time.
     await env.DB.prepare("INSERT OR IGNORE INTO settings (name, value) VALUES ('verify_token', ?)").bind("bot-" + crypto.randomUUID().replace(/-/g, "").slice(0, 16)).run();
   }
   const any = await env.DB.prepare("SELECT id FROM rules LIMIT 1").first();
   if (!any && !(await getSetting(env, "seeded"))) {
-    await saveRule(env, { ...DEFAULT_RULE, active: 1 });
+    await saveRule(env, { ...DEFAULT_RULE, active: 0 }); // example, switched off until edited
     await setSetting(env, "seeded", "1");
   }
   ready = true;
@@ -252,9 +329,11 @@ async function count(env, ruleId, what) {
   await env.DB.prepare("INSERT INTO counters (name, value) VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET value = value + 1").bind(`${ruleId}:${what}`).run();
 }
 
+// Values saved on the admin page win. Secrets set in Cloudflare work too.
+const ENV_FALLBACK = { ig_token: "IG_TOKEN", app_secret: "APP_SECRET", verify_token: "VERIFY_TOKEN" };
 async function getSetting(env, name) {
   const row = await env.DB.prepare("SELECT value FROM settings WHERE name = ?").bind(name).first();
-  return row?.value || null;
+  return row?.value || (ENV_FALLBACK[name] && env[ENV_FALLBACK[name]]) || null;
 }
 
 async function setSetting(env, name, value) {
@@ -269,15 +348,18 @@ async function logError(env, e) {
 
 // ---------- Admin page ----------
 
+const adminPassword = (env) => env.ADMIN_PASSWORD || env.ADMIN_KEY;
+
 function loggedIn(request, env) {
   const auth = request.headers.get("authorization") || "";
   let pass = "";
   try { pass = auth.startsWith("Basic ") ? atob(auth.slice(6)).split(":").slice(1).join(":") : ""; } catch {}
-  return Boolean(env.ADMIN_PASSWORD) && pass.length === env.ADMIN_PASSWORD.length && timingSafeEqual(pass, env.ADMIN_PASSWORD);
+  const pw = adminPassword(env);
+  return Boolean(pw) && pass.length === pw.length && timingSafeEqual(pass, pw);
 }
 
 async function admin(request, env, url) {
-  if (!env.ADMIN_PASSWORD) return page("Almost there", `<p>Add a secret called <b>ADMIN_PASSWORD</b> to this Worker in Cloudflare (Settings, Variables and Secrets), then reload this page.</p>`);
+  if (!adminPassword(env)) return page("Almost there", `<p>Add a secret called <b>ADMIN_PASSWORD</b> to this Worker in Cloudflare (Settings, Variables and Secrets), then reload this page.</p>`);
   if (!loggedIn(request, env)) {
     return new Response("Password needed", { status: 401, headers: { "WWW-Authenticate": 'Basic realm="Comment Bot", charset="UTF-8"' } });
   }
@@ -335,7 +417,7 @@ async function admin(request, env, url) {
     const warnBtn = lines(r.buttons).some((t) => t.length > MAX_BUTTON);
     return `<form method="post" class="card">
 <input type="hidden" name="action" value="${isNew ? "add_rule" : "save_rule"}"><input type="hidden" name="id" value="${esc(r.id || "")}">
-<h3>${isNew ? "Add a keyword" : esc(r.keyword)}</h3>
+<h3>${isNew ? "Add a keyword" : esc(r.keyword)}${!isNew && !r.active ? ' <span class="small">(off)</span>' : ""}</h3>
 ${isNew ? "" : `<p class="small">${n("comments")} comments · ${n("replies")} public replies · ${n("dms")} DMs sent · ${n("clicks")} link clicks</p>`}
 <label>Keyword<small>The word people comment. Not case sensitive. Add several, separated by commas, to make them all work.</small><input name="keyword" value="${esc(r.keyword)}" required></label>
 <label>Your link<small>Where the DM button sends people.</small><input name="link" value="${esc(r.link)}" required></label>
@@ -358,15 +440,17 @@ ${notice ? `<p class="notice">${esc(notice)}</p>` : ""}
 <label>Callback URL</label>${copy(url.origin + "/webhook")}
 <label>Verify token</label>${copy(verify)}
 ${status(Boolean(verifiedAt), verifiedAt ? `Meta checked the webhook (${when(verifiedAt)})` : "Meta hasn't checked the webhook yet")}
-${status(Boolean(lastEvent), lastEvent ? `Last comment notification from Meta: ${when(lastEvent)}` : "No comment notifications from Meta yet")}
+${status(Boolean(lastEvent), lastEvent ? `Last notification from Meta: ${when(lastEvent)}` : "No notifications from Meta yet")}
 <form method="post"><input type="hidden" name="action" value="connect">
 <label>App secret<small>${secret ? "Saved. Paste a new one only to replace it." : "From your Meta app: App settings, Basic."}</small><input name="app_secret" type="password" autocomplete="off" placeholder="${secret ? "••••••••" : ""}"></label>
-<label>Instagram token<small>${conn.ok ? "Saved. Paste a new one only to replace it." : "The system user token from Meta Business settings (starts with EAA)."}</small><input name="ig_token" type="password" autocomplete="off" placeholder="${conn.ok ? "••••••••" : ""}"></label>
+<label>Meta token<small>${conn.ok ? "Saved. Paste a new one only to replace it." : "The system user token from Meta Business settings (starts with EAA). It works for Instagram and Facebook."}</small><input name="ig_token" type="password" autocomplete="off" placeholder="${conn.ok ? "••••••••" : ""}"></label>
 <button>Save</button></form>
 ${status(conn.ok, conn.text)}
 </section>
 <section>
 <h2>2. Keywords</h2>
+<p class="small">Each keyword works on both Instagram and Facebook. Tick <b>On</b> and click <b>Save</b> to switch a keyword on.</p>
+${rules.some((r) => r.active) ? "" : status(false, "No keywords are switched on yet, so the bot won't reply to anything.")}
 ${rules.map((r) => ruleForm(r, false)).join("")}
 ${ruleForm({ keyword: "", link: "https://", replies: DEFAULT_RULE.replies, dms: DEFAULT_RULE.dms, buttons: DEFAULT_RULE.buttons, active: 1 }, true)}
 </section>
