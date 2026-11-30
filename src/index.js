@@ -80,8 +80,10 @@ async function handleWebhook(data, env, origin) {
       const v = change.value || {};
       if (data.object === "page") {
         // Facebook Page: new comments arrive on the "feed" field.
-        if (change.field === "feed" && v.item === "comment" && v.verb === "add") {
-          await handleComment({ id: v.comment_id, text: v.message, fromId: v.from?.id }, facebook(env, myId), rules, env, origin);
+        if (change.field === "feed" && v.item === "comment" && v.verb === "add" && String(v.from?.id) !== myId) {
+          // Facebook often leaves the comment text out of the notification, so look it up.
+          const text = v.message ?? (await fbCommentText(env, myId, v.comment_id));
+          await handleComment({ id: v.comment_id, text, fromId: v.from?.id }, facebook(env, myId), rules, env, origin);
         }
       } else if (change.field === "comments") {
         await handleComment({ id: v.id, text: v.text, fromId: v.from?.id }, instagram(env, myId), rules, env, origin);
@@ -201,6 +203,22 @@ async function fb(env, pageId, path, body) {
     }
   }
   return res;
+}
+
+async function fbCommentText(env, pageId, commentId) {
+  if (!commentId) return null;
+  for (const fresh of [false, true]) {
+    const token = await pageToken(env, pageId, fresh);
+    if (!token) return null;
+    const res = await fetch(`${API}/${commentId}?fields=message`, { headers: { Authorization: `Bearer ${token}` } });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) return data.message || null;
+    if (fresh || data?.error?.code !== 190) {
+      await logError(env, `Couldn't read a Facebook comment: ${data?.error?.message || res.status}`);
+      return null;
+    }
+  }
+  return null;
 }
 
 async function pageToken(env, pageId, fresh) {
