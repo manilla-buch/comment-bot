@@ -67,6 +67,7 @@ async function receiveWebhook(request, env, ctx, url) {
   let data;
   try { data = JSON.parse(body); } catch { return new Response("Bad JSON", { status: 400 }); }
   await setSetting(env, "last_event_at", String(Date.now()));
+  await setSetting(env, "last_event_body", body.slice(0, 3000)); // shown on the admin page for troubleshooting
   ctx.waitUntil(handleWebhook(data, env, url.origin).catch((e) => logError(env, e?.stack || e)));
   return new Response("OK");
 }
@@ -399,9 +400,9 @@ async function admin(request, env, url) {
     }
   }
 
-  const [rules, conn, verify, secret, verifiedAt, lastEvent] = await Promise.all([
+  const [rules, conn, verify, secret, verifiedAt, lastEvent, lastBody] = await Promise.all([
     getRules(env), checkConnection(env), getSetting(env, "verify_token"), getSetting(env, "app_secret"),
-    getSetting(env, "webhook_verified_at"), getSetting(env, "last_event_at"),
+    getSetting(env, "webhook_verified_at"), getSetting(env, "last_event_at"), getSetting(env, "last_event_body"),
   ]);
   const { results: counterRows } = await env.DB.prepare("SELECT name, value FROM counters").all();
   const counters = Object.fromEntries(counterRows.map((r) => [r.name, r.value]));
@@ -441,6 +442,7 @@ ${notice ? `<p class="notice">${esc(notice)}</p>` : ""}
 <label>Verify token</label>${copy(verify)}
 ${status(Boolean(verifiedAt), verifiedAt ? `Meta checked the webhook (${when(verifiedAt)})` : "Meta hasn't checked the webhook yet")}
 ${status(Boolean(lastEvent), lastEvent ? `Last notification from Meta: ${when(lastEvent)}` : "No notifications from Meta yet")}
+${lastBody ? `<details><summary class="small">Show what Meta sent last</summary><pre class="err" style="white-space:pre-wrap">${esc(lastBody)}</pre></details>` : ""}
 <form method="post"><input type="hidden" name="action" value="connect">
 <label>App secret<small>${secret ? "Saved. Paste a new one only to replace it." : "From your Meta app: App settings, Basic."}</small><input name="app_secret" type="password" autocomplete="off" placeholder="${secret ? "••••••••" : ""}"></label>
 <label>Meta token<small>${conn.ok ? "Saved. Paste a new one only to replace it." : "The system user token from Meta Business settings (starts with EAA). It works for Instagram and Facebook."}</small><input name="ig_token" type="password" autocomplete="off" placeholder="${conn.ok ? "••••••••" : ""}"></label>
